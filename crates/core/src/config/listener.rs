@@ -242,6 +242,34 @@ pub struct UpgradePolicy {
     /// Protocol-specific actions. Protocol names are case-insensitive.
     #[serde(default, deserialize_with = "deserialize_upgrade_protocols")]
     pub protocols: BTreeMap<String, UpgradeAction>,
+
+    /// Time limits for locally managed WebSocket sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_websocket: Option<ManagedWebSocketLimits>,
+}
+
+/// Time budgets for managed applications on this listener.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ManagedWebSocketLimits {
+    /// Maximum connection lifetime in seconds.
+    pub session_timeout_secs: u64,
+    /// Maximum duration of one application operation, including delivery.
+    pub operation_timeout_secs: u64,
+}
+
+impl Default for ManagedWebSocketLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl ManagedWebSocketLimits {
+    /// The defaults also cap operator-specified limits.
+    pub const DEFAULT: Self = Self {
+        session_timeout_secs: 3600,
+        operation_timeout_secs: 300,
+    };
 }
 
 /// Deserialize protocol rules without silently overwriting duplicate YAML keys.
@@ -300,6 +328,14 @@ impl UpgradePolicy {
     /// action is configured for an unsupported protocol, or normalized rules
     /// contain duplicate identifiers.
     pub fn validate(&mut self) -> Result<(), String> {
+        if let Some(limits) = self.managed_websocket {
+            if !(1..=ManagedWebSocketLimits::DEFAULT.session_timeout_secs).contains(&limits.session_timeout_secs) {
+                return Err("managed_websocket.session_timeout_secs must be in 1..=3600".into());
+            }
+            if !(1..=ManagedWebSocketLimits::DEFAULT.operation_timeout_secs).contains(&limits.operation_timeout_secs) {
+                return Err("managed_websocket.operation_timeout_secs must be in 1..=300".into());
+            }
+        }
         let mut normalized = BTreeMap::new();
         for (protocol, &action) in &self.protocols {
             let Some(protocol) = normalize_upgrade_protocol(protocol) else {
@@ -438,6 +474,25 @@ impl ProtocolKind {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_websocket_limits_validate_partial_settings() {
+        let mut policy: UpgradePolicy =
+            serde_yaml::from_str("managed_websocket: {operation_timeout_secs: 15}").unwrap();
+        policy.validate().unwrap();
+        let limits = policy.managed_websocket.unwrap();
+        assert_eq!(limits.session_timeout_secs, 3600);
+        assert_eq!(limits.operation_timeout_secs, 15);
+        for field in [
+            "session_timeout_secs: 0",
+            "session_timeout_secs: 3601",
+            "operation_timeout_secs: 0",
+            "operation_timeout_secs: 301",
+        ] {
+            let mut invalid: UpgradePolicy = serde_yaml::from_str(&format!("managed_websocket: {{{field}}}")).unwrap();
+            assert!(invalid.validate().is_err(), "{field}");
+        }
+    }
 
     #[test]
     fn parse_listener_without_tls() {

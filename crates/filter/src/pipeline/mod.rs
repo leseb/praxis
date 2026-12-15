@@ -299,6 +299,16 @@ impl FilterPipeline {
         self.upgrade_policy = policy;
     }
 
+    /// Time budgets pinned to this listener generation.
+    #[cfg(feature = "managed-websocket")]
+    #[must_use]
+    pub fn managed_websocket_limits(&self) -> praxis_core::config::ManagedWebSocketLimits {
+        self.upgrade_policy
+            .as_ref()
+            .and_then(|policy| policy.managed_websocket)
+            .unwrap_or_default()
+    }
+
     /// Whether a protocol upgrade is allowed by this pipeline's listener policy.
     #[must_use]
     pub fn permits_upgrade(&self, protocol: &str) -> bool {

@@ -107,13 +107,32 @@ Pipeline construction rejects duplicate paths, branch-local reservations,
 and owners configured with `failure_mode: open`.
 
 
+### Managed session limits
+
+Configure these optional limits on the listener. The example shows the
+defaults, which are also the maximum values. Each minimum is one second.
+
+```yaml
+upgrade_policy:
+  protocols:
+    websocket: passthrough
+  managed_websocket:
+    session_timeout_secs: 3600
+    operation_timeout_secs: 300
+```
+
+Use `ManagedWebSocketContext::operation_deadline()` once per operation.
+The returned deadline includes response delivery and is capped by the
+session deadline. The transport closes the connection at session expiry.
+
 ### Filtered HTTP callouts
 
 With chain binding enabled, a managed WebSocket application can use
 `ManagedWebSocketContext::send_http` to dispatch an operation through the
 claiming filter's configured outbound HTTP chain. Declare streaming support
 on that filter and configure the chain to select the destination. Supply
-finite body budgets and an absolute deadline for each operation.
+finite body budgets and an absolute deadline for each operation. Request-head
+hooks run before any buffered request-body consumers.
 
 Consume the filtered response incrementally. Race body reads and WebSocket
 sends against both the operation deadline and

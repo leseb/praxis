@@ -105,6 +105,19 @@ impl crate::HttpFilter for ScopedCalloutBuffer {
         "scoped_callout_buffer"
     }
 
+    fn runs_request_head(&self) -> bool {
+        true
+    }
+
+    async fn on_request_head(
+        &self,
+        ctx: &mut crate::HttpFilterContext<'_>,
+    ) -> Result<crate::FilterAction, crate::FilterError> {
+        assert!(ctx.get_filter_state::<()>().is_none());
+        ctx.insert_filter_state(());
+        Ok(crate::FilterAction::Continue)
+    }
+
     async fn on_request(
         &self,
         ctx: &mut crate::HttpFilterContext<'_>,
@@ -129,10 +142,11 @@ impl crate::HttpFilter for ScopedCalloutBuffer {
 
     async fn on_request_body(
         &self,
-        _: &mut crate::HttpFilterContext<'_>,
+        ctx: &mut crate::HttpFilterContext<'_>,
         _: &mut Option<bytes::Bytes>,
         _: bool,
     ) -> Result<crate::FilterAction, crate::FilterError> {
+        assert_eq!(ctx.remove_filter_state::<()>(), Some(()));
         Ok(crate::FilterAction::Reject(crate::Rejection::status(403)))
     }
 }

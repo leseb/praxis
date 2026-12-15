@@ -592,7 +592,7 @@ impl FilteredSubrequestExecutor {
     ///
     /// This is the deliberately small entry point for application callout
     /// filters that bound an outbound chain via
-    /// [`ChainBindingContext::bind_chain`]. It runs the request, request-body,
+    /// [`ChainBindingContext::bind_chain`]. It runs the request-head, request, request-body,
     /// response, and (for buffered responses) response-body phases; enforces the
     /// resolved destination authority, DNS/SSRF, TLS/SNI, Host, deadline, and
     /// transport limits; and materializes any staged [`PendingCredentials`] only
@@ -1134,6 +1134,13 @@ impl FilteredSubrequestExecutor {
 
         let timed: Result<Result<RawResponse, FilterError>, tokio::time::error::Elapsed> =
             tokio::time::timeout_at(step_deadline.into(), async {
+            // Publish head-derived facts before buffered consumers run.
+            if !inherits_binding && pipeline.has_request_head_phase() {
+                let action = pipeline.execute_http_request_head(&mut filter_ctx).await?;
+                if let FilterAction::Reject(rejection) = action {
+                    return Ok(RawResponse::Rejected(rejection));
+                }
+            }
             let mut request_body = Some(current_request.body.clone());
             if body_exceeds_limit(
                 filter_ctx.request_body_mode,
