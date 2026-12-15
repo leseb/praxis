@@ -27,8 +27,6 @@ use crate::http::pingora::{
     websocket_session::{ReadEvent, WebSocketSession},
 };
 
-/// Maximum lifetime of an experimental managed session.
-const SESSION_LIMIT: Duration = Duration::from_secs(3600);
 /// Maximum interval without a complete inbound message or outbound work.
 const IDLE_LIMIT: Duration = Duration::from_secs(60);
 /// Maximum time allotted to an application write or session teardown.
@@ -97,7 +95,11 @@ pub(super) async fn dispatch(
         if ctx.cached_executed_filter_indices.get(index) != Some(&true) {
             continue;
         }
-        let context = ManagedWebSocketContext::new(session.req_header().uri.clone(), ctx.extensions.get().cloned());
+        let context = ManagedWebSocketContext::with_limits(
+            session.req_header().uri.clone(),
+            ctx.extensions.get().cloned(),
+            pipeline.managed_websocket_limits(),
+        );
         match filter.on_managed_websocket(&context).await {
             ManagedWebSocketDecision::Pass => (),
             ManagedWebSocketDecision::Reject(rejection) => {
@@ -242,14 +244,15 @@ async fn drive(
     let (inbound, incoming) = mpsc::channel(1);
     let (outgoing, mut outbound) = mpsc::channel(1);
     let mut io = ApplicationIo { incoming, outgoing };
+    let expires = context.session_deadline();
     let mut application = application.run(context, &mut io);
-    let result = tokio::select! {
-        () = shutdown(lifecycle) => Some(CloseCode::Away),
-        () = tokio::time::sleep(SESSION_LIMIT) => Some(CloseCode::Away),
+    let (result, completed) = tokio::select! {
+        () = shutdown(lifecycle) => (Some(CloseCode::Away), false),
+        () = tokio::time::sleep_until(expires.into()) => (Some(CloseCode::Away), false),
         result = &mut application => {
-            Some(if result.is_ok() { CloseCode::Normal } else { CloseCode::Error })
+            (Some(if result.is_ok() { CloseCode::Normal } else { CloseCode::Error }), true)
         },
-        result = relay(&mut wire, &inbound, &mut outbound) => result,
+        result = relay(&mut wire, &inbound, &mut outbound) => (result, false),
     };
     drop(closing);
     drop(inbound);
@@ -257,8 +260,13 @@ async fn drive(
     let Some(result) = result else {
         return finish_peer_close(wire.shutdown(), application).await;
     };
+    // Notify a pending application before dropping it so it can dispose of
+    // outstanding operations. A completed future must never be polled again.
+    if !completed && tokio::time::timeout(WRITE_LIMIT, &mut application).await.is_err() {
+        tracing::warn!("managed WebSocket cleanup exceeded deadline");
+    }
     drop(application);
-    let _close = tokio::time::timeout(WRITE_LIMIT, wire.close(result)).await;
+    let _close = tokio::time::timeout(WRITE_LIMIT, Box::pin(wire.close(result))).await;
     result == CloseCode::Error
 }
 
@@ -411,6 +419,47 @@ mod tests {
         assert!(finish_peer_close(pending(), application).await);
         assert_eq!(started.elapsed(), WRITE_LIMIT);
         assert!(receiver.await.is_err());
+    }
+
+    /// Signals once the application has observed closure and finished cleanup.
+    struct CleanupProbe(oneshot::Sender<()>);
+
+    #[async_trait::async_trait]
+    impl ManagedWebSocketApplication for CleanupProbe {
+        async fn run(
+            self: Box<Self>,
+            context: ManagedWebSocketContext,
+            _: &mut dyn ManagedWebSocketIo,
+        ) -> Result<(), FilterError> {
+            context.closed().await;
+            tokio::task::yield_now().await;
+            assert!(self.0.send(()).is_ok());
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_expiry_awaits_application_cleanup() -> Result<(), FilterError> {
+        let (mut client, server) = tokio::io::duplex(2048);
+        client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await?;
+        let mut session = Session::new_h1(Box::new(server));
+        assert!(session.read_request().await?);
+        let wire = WebSocketSession::new(LocalWebSocket::commit(&mut session).await?);
+        let mut context = ManagedWebSocketContext::with_limits(
+            "/".parse()?,
+            None,
+            praxis_core::config::ManagedWebSocketLimits {
+                session_timeout_secs: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(context.operation_deadline(), context.session_deadline());
+        let (closing, closed) = tokio::sync::watch::channel(());
+        context.attach_close_receiver(closed);
+        let (done, mut completed) = oneshot::channel();
+        Box::pin(drive(wire, Box::new(CleanupProbe(done)), context, closing, None)).await;
+        assert_eq!(completed.try_recv(), Ok(()));
+        Ok(())
     }
 
     #[tokio::test]

@@ -3,6 +3,8 @@
 
 //! Filter-facing contracts for locally managed WebSocket sessions.
 
+use std::time::{Duration, Instant};
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::Uri;
@@ -11,6 +13,10 @@ use crate::{AuthenticatedIdentity, FilterError, Rejection};
 
 /// Immutable request metadata projected by the downstream protocol before takeover.
 pub struct ManagedWebSocketContext {
+    /// Absolute cutoff shared with the transport driver.
+    expires: Instant,
+    /// Budget for each application operation.
+    operation_timeout: Duration,
     /// Approved request target.
     target: Uri,
     /// Identity established by authentication filters, when present.
@@ -25,8 +31,20 @@ pub struct ManagedWebSocketContext {
 impl ManagedWebSocketContext {
     /// Build the context from the approved target and authenticated identity.
     #[must_use]
-    pub const fn new(target: Uri, identity: Option<AuthenticatedIdentity>) -> Self {
+    pub fn new(target: Uri, identity: Option<AuthenticatedIdentity>) -> Self {
+        Self::with_limits(target, identity, praxis_core::config::ManagedWebSocketLimits::default())
+    }
+
+    /// Bind the validated listener limits to the session before admission.
+    #[must_use]
+    pub fn with_limits(
+        target: Uri,
+        identity: Option<AuthenticatedIdentity>,
+        limits: praxis_core::config::ManagedWebSocketLimits,
+    ) -> Self {
         Self {
+            expires: Instant::now() + Duration::from_secs(limits.session_timeout_secs),
+            operation_timeout: Duration::from_secs(limits.operation_timeout_secs),
             target,
             identity,
             #[cfg(feature = "chain-binding")]
@@ -69,11 +87,12 @@ impl ManagedWebSocketContext {
         request: &crate::SubRequest,
         max_request_bytes: usize,
         max_response_bytes: usize,
-        deadline: std::time::Instant,
+        deadline: Instant,
     ) -> Result<crate::OutboundHttpOutcome, FilterError> {
         if request.body.len() > max_request_bytes {
             return Err("managed WebSocket HTTP request exceeds its body limit".into());
         }
+        let deadline = deadline.min(self.operation_deadline());
         tokio::select! {
             biased;
             () = self.closed() => Err(SessionClosed.into()),
@@ -89,6 +108,18 @@ impl ManagedWebSocketContext {
                 ).await
             } => result,
         }
+    }
+
+    /// Return the absolute session cutoff.
+    #[must_use]
+    pub const fn session_deadline(&self) -> Instant {
+        self.expires
+    }
+
+    /// Start an operation budget covering dispatch, streaming and delivery.
+    #[must_use]
+    pub fn operation_deadline(&self) -> Instant {
+        self.expires.min(Instant::now() + self.operation_timeout)
     }
 
     /// Wait until the driver ends the session. Race this against the entire
